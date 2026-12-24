@@ -16,12 +16,10 @@ typedef struct {
     uint32_t size, hz;
     uint8_t cursor, digit, set_row, gain;
     bool filter, tx, running;
+    bool ok_held, ok_long, ok_turned;
     volatile bool stop, done;
     volatile uint8_t progress;
     const char* status;
-    const char* module;
-    char err[40];
-    uint8_t radio;
     FuriThread* thread;
     Rf rf;
     Dsp dsp;
@@ -32,23 +30,15 @@ static const char* const menu[] = {
 
 static const uint32_t steps[] = {100000000, 10000000, 1000000, 100000, 10000, 1000, 100, 10};
 
+/* The ESP32 port has no region lock, so the app enforces the EU short range device
+ * bands that the original got from the Flipper region table. */
 static const char* freq_state(uint32_t hz) {
-
-    switch(furi_hal_subghz_check_tx(hz)) {
-    case SubGhzTxUnsupported:
+    if(!((hz >= 281000000 && hz <= 361000000) || (hz >= 378000000 && hz <= 481000000) ||
+         (hz >= 749000000 && hz <= 962000000)))
         return "Not supported by CC1101";
-    case SubGhzTxBlockedRegionNotProvisioned:
-        return "Region not set on Flipper";
-    case SubGhzTxBlockedRegion:
-        return "TX blocked by region";
-    case SubGhzTxBlockedDefault:
-        return "TX outside default range";
-    default:
-        break;
-    }
-    if(!furi_hal_subghz_is_tx_allowed(hz)) return "TX blocked by firmware";
-    if(!furi_hal_region_is_frequency_allowed(hz)) return "TX blocked by region";
-    return "TX allowed";
+    if((hz >= 433050000 && hz <= 434790000) || (hz >= 868150000 && hz <= 868550000))
+        return "TX allowed";
+    return "TX outside EU SRD bands";
 }
 
 static const char* file_name(App* a) {
@@ -74,7 +64,7 @@ static void draw(Canvas* c, void* ctx) {
         canvas_draw_str(c, 2, 63, t);
     } else if(a->screen == Credits) {
         static const char* const lines[] = {
-            "Audio Radio Player v1.5",
+            "Audio Radio Player v1.5 TE",
             "by Cybersecpwnerrr",
             "Inspired by, with code from:",
             "github.com/yo3gnd/fmtx",
@@ -103,38 +93,29 @@ static void draw(Canvas* c, void* ctx) {
         uint32_t real = (uint64_t)a->hz * 65536 / 26000000 * 26000000 / 65536;
         snprintf(t, sizeof(t), "Tunes %lu.%06lu", real / 1000000, real % 1000000);
         canvas_draw_str(c, 4, 54, t);
-        canvas_draw_str(c, 4, 63, "< > digit   up/down change");
+        canvas_draw_str(c, 4, 63, "turn: change  OK: next digit");
     } else if(a->screen == Play) {
         canvas_draw_str(c, 2, 9, file_name(a));
         snprintf(
             t, sizeof(t), "%lu.%05lu MHz %s", a->hz / 1000000, (a->hz % 1000000) / 10,
-            !a->tx                        ? "PRE" :
-            a->running                    ? (a->rf.external ? "EXT" : "INT") :
-            a->radio == FmtxRadioAuto     ? "AUTO" :
-            a->radio == FmtxRadioExternal ? "EXT" :
-                                            "INT");
+            a->tx ? "TX" : "PRE");
         canvas_draw_str(c, 2, 19, t);
         snprintf(t, sizeof(t), "Gain %u/8  Filter %s", a->gain, a->filter ? "on" : "off");
         canvas_draw_str(c, 2, 29, t);
         canvas_draw_str(c, 2, 39, a->status);
-        elements_progress_bar(c, 2, 41, 124, a->progress / 100.0f);
+        canvas_draw_str(c, 2, 53, a->tx ? "hold+turn: tune 1 kHz" : "turn: gain");
+        canvas_draw_frame(c, 2, 42, 124, 4);
+        canvas_draw_box(c, 2, 42, a->progress * 124 / 100, 4);
         elements_button_center(c, a->running ? "Stop" : "Start");
-        if(a->tx) {
-            elements_button_left(c, "-1k");
-            elements_button_right(c, "+1k");
-        }
     } else {
-        static const char* const radios[] = {"Auto", "External CC1101", "Internal"};
-        char rows[4][32];
-        snprintf(rows[0], 32, "Radio: %s", radios[a->radio]);
-        snprintf(rows[1], 32, "Voice filter: %s", a->filter ? "On" : "Off");
-        snprintf(rows[2], 32, "Audio gain: %u/8", a->gain);
-        snprintf(rows[3], 32, "Find module: %s", a->module);
-        for(int i = 0; i < 4; i++) {
+        char rows[2][32];
+        snprintf(rows[0], 32, "Voice filter: %s", a->filter ? "On" : "Off");
+        snprintf(rows[1], 32, "Audio gain: %u/8", a->gain);
+        for(int i = 0; i < 2; i++) {
             if(i == a->set_row) canvas_draw_str(c, 2, 12 + i * 13, ">");
             canvas_draw_str(c, 10, 12 + i * 13, rows[i]);
         }
-        canvas_draw_str(c, 2, 63, "OK: change / scan");
+        canvas_draw_str(c, 2, 63, "OK: change");
     }
 }
 
@@ -160,8 +141,7 @@ static int32_t worker(void* ctx) {
         if(a->tx)
             rfdrain(&a->rf, 2000);
         else
-            for(int i = 0; i < PREVIEW_SIZE && !a->stop;) {
-                if(preview_put(0)) i++; else furi_delay_ms(5);
+            while(!a->stop && !preview_drain()) {
             }
     }
     a->status = err ? err : a->stop ? "Stopped" : "Finished";
@@ -192,19 +172,14 @@ static void start(App* a) {
     a->dsp.on = a->filter;
     if(a->tx) {
         rfinit(&a->rf, a->hz);
-        rfhold(&a->rf, 6);
         rfgain(&a->rf, a->gain);
-        rfselect(&a->rf, a->radio);
         a->status = freq_state(a->hz);
         if(strcmp(a->status, "TX allowed")) return;
         if(!rfstart(&a->rf)) {
-            snprintf(
-                a->err, sizeof(a->err), "Fail E:%s I:%s", a->rf.ext_err ? a->rf.ext_err : "-",
-                a->rf.int_err ? a->rf.int_err : "-");
-            a->status = a->err;
+            a->status = "Radio start failed";
             return;
         }
-        a->status = a->rf.external ? "TX via external module" : "TX via internal radio";
+        a->status = "On air";
     } else {
         if(!preview_start()) {
             a->status = "Speaker busy";
@@ -239,6 +214,22 @@ static void pick_file(App* a) {
     furi_record_close(RECORD_DIALOGS);
 }
 
+static void tune(App* a, InputKey k) {
+    if(!a->tx) return;
+    bool down = k == InputKeyLeft || k == InputKeyUp;
+    uint32_t next = down ? a->hz - 1000 : a->hz + 1000;
+    if(strcmp(freq_state(next), "TX allowed")) return;
+    a->hz = next;
+    if(a->running) {
+        rfpause(&a->rf);
+        a->rf.hz = next;
+        if(!rfresume(&a->rf)) {
+            stop(a);
+            a->status = "Retune failed";
+        }
+    }
+}
+
 static bool handle(App* a, InputKey k) {
     if(a->screen == Menu) {
         if(k == InputKeyBack) return false;
@@ -266,13 +257,16 @@ static bool handle(App* a, InputKey k) {
             a->screen = Menu;
         }
     } else if(a->screen == Freq) {
+        if(k == InputKeyOk) a->digit = (a->digit + 1) % 8;
         if(k == InputKeyLeft && a->digit) a->digit--;
         if(k == InputKeyRight && a->digit < 7) a->digit++;
         uint32_t step = steps[a->digit];
         if(k == InputKeyUp && a->hz + step <= 999999990) a->hz += step;
         if(k == InputKeyDown && a->hz >= step) a->hz -= step;
     } else if(a->screen == Play) {
-        if((k == InputKeyUp && a->gain < 8) || (k == InputKeyDown && a->gain > 1)) {
+        if(k == InputKeyLeft || k == InputKeyRight) {
+            tune(a, k);
+        } else if((k == InputKeyUp && a->gain < 8) || (k == InputKeyDown && a->gain > 1)) {
             a->gain += k == InputKeyUp ? 1 : -1;
             if(a->running && a->tx) rfgain(&a->rf, a->gain);
         }
@@ -281,33 +275,42 @@ static bool handle(App* a, InputKey k) {
                 stop(a);
             else
                 start(a);
-        } else if(a->tx && (k == InputKeyLeft || k == InputKeyRight)) {
-            uint32_t next = k == InputKeyLeft ? a->hz - 1000 : a->hz + 1000;
-            if(strcmp(freq_state(next), "TX allowed")) return true;
-            a->hz = next;
-            if(a->running) {
-                rfpause(&a->rf);
-                a->rf.hz = next;
-                if(!rfresume(&a->rf)) {
-                    stop(a);
-                    a->status = "Retune failed";
-                }
-            }
         }
     } else {
-        if(k == InputKeyUp) a->set_row = (a->set_row + 3) % 4;
-        if(k == InputKeyDown) a->set_row = (a->set_row + 1) % 4;
+        if(k == InputKeyUp || k == InputKeyDown) a->set_row ^= 1;
         if(k == InputKeyOk) {
-            if(a->set_row == 0) a->radio = (a->radio + 1) % 3;
-            if(a->set_row == 1) a->filter = !a->filter;
-            if(a->set_row == 2) a->gain = a->gain % 8 + 1;
-            if(a->set_row == 3) {
-                rfinit(&a->rf, a->hz);
-                a->module = rfexternal(&a->rf) ? "CC1101 OK" : "none";
-            }
+            if(a->set_row == 0) a->filter = !a->filter;
+            if(a->set_row == 1) a->gain = a->gain % 8 + 1;
         }
     }
     return true;
+}
+
+/* T-Embed: pressing the knob and turning it reports Left/Right for the first 500 ms
+ * and Up/Down after the long press. On the play screen both mean "tune"; a long
+ * press released without turning toggles the voice filter. */
+static bool on_input(App* a, const InputEvent* e) {
+    if(e->key == InputKeyOk) {
+        if(e->type == InputTypePress && !a->ok_held) {
+            a->ok_held = true;
+            a->ok_long = a->ok_turned = false;
+        } else if(e->type == InputTypeLong) {
+            a->ok_long = true;
+        } else if(e->type == InputTypeRelease) {
+            if(a->screen == Play && a->ok_long && !a->ok_turned) {
+                a->filter = !a->filter;
+                a->dsp.on = a->filter;
+            }
+            a->ok_held = false;
+        }
+    }
+    if(e->type != InputTypeShort && e->type != InputTypeRepeat) return true;
+    if(a->screen == Play && a->ok_held && e->key != InputKeyOk && e->key != InputKeyBack) {
+        a->ok_turned = true;
+        tune(a, e->key);
+        return true;
+    }
+    return handle(a, e->key);
 }
 
 static void input(InputEvent* e, void* ctx) {
@@ -322,9 +325,7 @@ int32_t audio_radio_app(void* p) {
     a->gain = 2;
     a->filter = true;
     a->status = "";
-    a->module = "press OK";
-    a->radio = FmtxRadioAuto;
-    FuriMessageQueue* q = furi_message_queue_alloc(8, sizeof(InputEvent));
+    FuriMessageQueue* q = furi_message_queue_alloc(32, sizeof(InputEvent));
     ViewPort* vp = view_port_alloc();
     view_port_draw_callback_set(vp, draw, a);
     view_port_input_callback_set(vp, input, q);
@@ -333,17 +334,12 @@ int32_t audio_radio_app(void* p) {
     InputEvent e;
     bool run = true;
     while(run) {
-        if(furi_message_queue_get(q, &e, 100) == FuriStatusOk &&
-           (e.type == InputTypeShort || e.type == InputTypeRepeat))
-            run = handle(a, e.key);
-        else if(a->screen == Play && e.type == InputTypeLong && e.key == InputKeyOk) {
-            a->filter = !a->filter;
-            a->dsp.on = a->filter;
-        }
+        if(furi_message_queue_get(q, &e, 100) == FuriStatusOk) run = on_input(a, &e);
         if(a->running && a->done) stop(a);
         view_port_update(vp);
     }
     stop(a);
+    furi_hal_light_set(LightRed | LightGreen | LightBlue, 0);
     gui_remove_view_port(gui, vp);
     view_port_free(vp);
     furi_record_close(RECORD_GUI);
