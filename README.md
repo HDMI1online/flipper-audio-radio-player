@@ -41,7 +41,8 @@ Copy `dist/audio_radio_player.fap` to `/ext/apps/Sub-GHz/` on the SD card, then 
 - After picking a file, turning the wheel also leaves the info screen (upstream: OK only).
 - **Transmit** sends the bit stream by I2S DMA instead of the firmware's async TX. That one runs an
   interrupt routine for every bit, too much next to the screen on the port's single 160 MHz core.
-- While sound is running the screen refreshes about 6 times per second.
+- The screen redraws after input and otherwise only 1 to 7 times per second, because a full redraw
+  is slow on the shared SPI bus (upstream: 20 times per second).
 - The preview plays 16-bit audio over I2S instead of 8-bit PWM.
 
 ## Building

@@ -427,9 +427,11 @@ bool rfscanopen(Rf* rf) {
 }
 float rfscanread(Rf* rf, uint32_t hz) {
     UNUSED(rf);
+    rfhog(true);
     furi_hal_subghz_idle();
     furi_hal_subghz_set_frequency_and_path(hz);
     furi_hal_subghz_rx();
+    rfhog(false); // the screen gets its turn while the receiver settles
     furi_delay_ms(3);
     return furi_hal_subghz_get_rssi();
 }

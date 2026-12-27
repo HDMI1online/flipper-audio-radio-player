@@ -57,7 +57,7 @@ static bool ignored(Scan* s, uint32_t hz) {
 
 void scan_step(Scan* s, Rf* rf) {
     char name[16];
-    for(int n = 0; n < 12 && !s->found; n++) {
+    for(int n = 0; n < 3 && !s->found; n++) {
         uint32_t i = s->pos;
         s->pos = (s->pos + 1) % count(s);
         uint32_t hz = channel(s, i, name);

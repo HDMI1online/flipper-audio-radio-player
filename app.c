@@ -1617,8 +1617,23 @@ static bool handle(App* a, InputKey k) {
 }
 
 static void input(InputEvent* e, void* ctx) {
+    // Two of the three events per wheel step carry nothing the app uses.
+    if(e->type == InputTypePress) return;
+    if(e->type == InputTypeRelease && e->key != InputKeyOk && e->key != InputKeyBack) return;
     RawInput raw = {.event = *e, .at = furi_get_tick()};
     furi_message_queue_put(ctx, &raw, 0);
+}
+
+// A redraw sends the whole screen over the slow shared SPI bus (about 35 ms), and the
+// wheel has to wait for it. So draw after input, and otherwise only as often as the
+// current screen really moves.
+#define FRAME_MS 50
+static uint32_t redraw_ms(const App* a) {
+    if(a->screen == Menu) return 300; // icons, exit hint
+    if(a->screen == Play) return a->running && !a->paused ? 150 : 350;
+    if(a->screen == Meter) return 150;
+    if(a->screen == Scanner && !a->scan.found) return 200;
+    return 1000;
 }
 
 int32_t audio_radio_app(void* p) {
@@ -1659,9 +1674,11 @@ int32_t audio_radio_app(void* p) {
     InputMap keys = {0};
     bool run = true;
     uint32_t drawn = 0;
+    bool dirty = true;
     while(run) {
-        bool got = furi_message_queue_get(
-                       q, &raw, a->screen == Scanner && !a->scan.found ? 5 : 50) == FuriStatusOk;
+        bool scanning = a->screen == Scanner && !a->scan.found;
+        uint32_t wait = scanning ? 1 : dirty ? 10 : 50;
+        bool got = furi_message_queue_get(q, &raw, wait) == FuriStatusOk;
         while(got && !input_map(
                          &keys, &raw,
                          a->screen != Play ? InputScreenOther :
@@ -1709,15 +1726,18 @@ int32_t audio_radio_app(void* p) {
         tick(a);
         if(a->running && a->done) stop(a);
         watch_channel(a);
-        if(a->screen == Meter) a->meter = rfscanread(&a->rf, a->hz);
-        if(a->screen == Scanner && !a->scan.found) scan_step(&a->scan, &a->rf);
         alerts(a, was_running);
         furi_mutex_release(a->lock);
-        // A full redraw takes about 30 ms, so go easy on it while sound is running.
-        uint32_t now = furi_get_tick();
-        if(got || !a->running || now - drawn >= furi_ms_to_ticks(150)) {
+        // Measuring takes time. Only this thread changes the screen, so the display
+        // does not have to wait for it.
+        if(a->screen == Meter) a->meter = rfscanread(&a->rf, a->hz);
+        if(a->screen == Scanner && !a->scan.found) scan_step(&a->scan, &a->rf);
+        if(got || was_running != a->running || (scanning && a->scan.found)) dirty = true;
+        uint32_t since = furi_get_tick() - drawn;
+        if(since >= furi_ms_to_ticks(dirty ? FRAME_MS : redraw_ms(a))) {
             view_port_update(vp);
-            drawn = now;
+            drawn = furi_get_tick();
+            dirty = false;
         }
     }
     if(a->screen == Scanner) scan_stop(a);
