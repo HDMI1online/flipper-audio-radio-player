@@ -3,6 +3,18 @@
 #include <string.h>
 #include "tembed_compat.h"
 #include <lib/drivers/cc1101_regs.h>
+#include <driver/i2s_std.h>
+#include <furi_hal_spi_bus.h>
+#include <soc/gpio_reg.h>
+#include <soc/gpio_sig_map.h>
+
+// The firmware's async TX asks for every single bit in an interrupt. At 48000 bits
+// per second on one 160 MHz core that starves the screen, the wheel and the LED
+// driver. Here a thread prepares the bits in blocks and I2S clocks them into the
+// CC1101 data pin by DMA. Every decision becomes 8 equal bits, one byte.
+#define TX_RATE 12000 // stereo 16 bit frames: 4 decisions each = 48000 per second
+#define TX_FRAMES 240 // 20 ms
+#define TX_BLOCKS 4
 
 static const uint8_t fmtx_preset[] = {
     CC1101_IOCFG0,
@@ -103,31 +115,131 @@ void rfgain(Rf* rf, uint8_t gain) {
     __DMB();
 }
 
-static LevelDuration rfbit(void* ctx) {
-    Rf* rf = ctx;
-    uint32_t us;
-    if(rf->lock_decisions) {
+// One delta-sigma decision. Plays silence while the radio is paused.
+static bool rfbit(Rf* rf) {
+    if(!rf->on) {
+        rf->s = 0;
+    } else if(rf->lock_decisions) {
         rf->lock_decisions--;
         rf->s = 0;
-    } else if(rf->sphase == 0) {
-        if(rf->drain && rf->tail == rf->head) return level_duration_reset();
-        rf->s = rfpop(rf);
+    } else {
+        if(rf->sphase == 0) {
+            if(rf->drain && rf->tail == rf->head) rf->ended = true;
+            rf->s = rf->ended ? 0 : rfpop(rf);
+        }
+        rf->sphase++;
+        if(rf->sphase == rf->sample_decisions) rf->sphase = 0;
     }
-    rf->sphase++;
-    if(rf->sphase == rf->sample_decisions) rf->sphase = 0;
-
     rf->err += rf->s;
     rf->bit = rf->err >= 0;
     rf->err += rf->bit ? -32767 : 32768;
+    return rf->bit;
+}
 
-    rf->slot++;
-    if(rf->slot == 6U) {
-        rf->slot = 0;
-        us = 20U;
-    } else {
-        us = 21U;
+static int32_t rfwriter(void* ctx) {
+    Rf* rf = ctx;
+    uint16_t block[TX_FRAMES * 2];
+    uint8_t flushed = 0;
+    while(rf->writing) {
+        for(size_t i = 0; i < COUNT_OF(block); i++) {
+            uint16_t first = rfbit(rf) ? 0xFF00 : 0;
+            block[i] = first | (rfbit(rf) ? 0x00FF : 0);
+        }
+        size_t written;
+        if(i2s_channel_write(rf->i2s, block, sizeof(block), &written, 200) != ESP_OK)
+            furi_delay_ms(5);
+        // Done once the last samples have left the DMA buffers.
+        if(rf->ended && !rf->complete && ++flushed > TX_BLOCKS) rf->complete = true;
     }
-    return level_duration_make(rf->bit, us);
+    return 0;
+}
+
+static uint32_t rfpin(void) {
+    return tembed_radio()->get_data_gpio()->pin;
+}
+
+// While receiving, the CC1101 drives the data pin itself, so let go of it.
+static void rfattach(Rf* rf, bool attach) {
+    uint32_t pin = rfpin();
+    uint32_t out = GPIO_FUNC0_OUT_SEL_CFG_REG + pin * 4;
+    if(attach) {
+        REG_WRITE(out, rf->routing);
+        REG_WRITE(GPIO_ENABLE_W1TS_REG, 1UL << pin);
+    } else {
+        REG_WRITE(GPIO_ENABLE_W1TC_REG, 1UL << pin);
+        REG_WRITE(out, SIG_GPIO_OUT_IDX | GPIO_FUNC0_OEN_SEL);
+    }
+}
+
+static bool rfopen(Rf* rf) {
+    i2s_chan_config_t chan = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_1, I2S_ROLE_MASTER);
+    i2s_chan_handle_t handle;
+    chan.dma_desc_num = TX_BLOCKS;
+    chan.dma_frame_num = TX_FRAMES;
+    chan.auto_clear = true;
+    if(i2s_new_channel(&chan, &handle, NULL) != ESP_OK) return false;
+    i2s_std_config_t std = {
+        .clk_cfg = I2S_STD_CLK_DEFAULT_CONFIG(TX_RATE),
+        .slot_cfg =
+            I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_STEREO),
+        .gpio_cfg = {
+            .mclk = I2S_GPIO_UNUSED,
+            .bclk = I2S_GPIO_UNUSED,
+            .ws = I2S_GPIO_UNUSED,
+            .dout = rfpin(),
+            .din = I2S_GPIO_UNUSED,
+        }};
+    if(i2s_channel_init_std_mode(handle, &std) != ESP_OK ||
+       i2s_channel_enable(handle) != ESP_OK) {
+        i2s_del_channel(handle);
+        furi_hal_gpio_init(
+            tembed_radio()->get_data_gpio(), GpioModeInput, GpioPullNo, GpioSpeedLow);
+        return false;
+    }
+    rf->i2s = handle;
+    rf->routing = REG_READ(GPIO_FUNC0_OUT_SEL_CFG_REG + rfpin() * 4);
+    rf->ended = rf->complete = false;
+    rf->writing = true;
+    rf->writer = furi_thread_alloc_ex("ArpRadio", 4 * 1024, rfwriter, rf);
+    furi_thread_set_priority(rf->writer, FuriThreadPriorityHigh);
+    furi_thread_start(rf->writer);
+    return true;
+}
+
+static void rfclose(Rf* rf) {
+    if(!rf->i2s) return;
+    rf->writing = false;
+    furi_thread_join(rf->writer);
+    furi_thread_free(rf->writer);
+    rf->writer = NULL;
+    i2s_channel_disable(rf->i2s);
+    i2s_del_channel(rf->i2s);
+    rf->i2s = NULL;
+    furi_hal_gpio_init(tembed_radio()->get_data_gpio(), GpioModeInput, GpioPullNo, GpioSpeedLow);
+}
+
+static bool rfkey(Rf* rf) {
+    rfattach(rf, true);
+    if(tembed_radio()->set_tx()) {
+        rf->on = true;
+        return true;
+    }
+    rfattach(rf, false);
+    furi_hal_subghz_idle();
+    return false;
+}
+
+static void rfunkey(Rf* rf) {
+    rf->on = false;
+    furi_hal_subghz_idle();
+    if(rf->i2s) rfattach(rf, false);
+}
+
+void rfhog(bool hog) {
+    if(hog)
+        furi_hal_spi_bus_lock();
+    else
+        furi_hal_spi_bus_unlock();
 }
 
 static void txled(bool on) {
@@ -154,78 +266,20 @@ void rfselect(Rf* rf, FmtxRadio radio) {
     rf->selected = radio <= FmtxRadioInternal ? radio : FmtxRadioAuto;
 }
 
-static void rfextclose(Rf* rf) {
-    if(rf->device && rf->device_started) {
-        subghz_devices_sleep(rf->device);
-        subghz_devices_end(rf->device);
-    }
-    rf->device = NULL;
-    rf->device_started = false;
-    rf->external = false;
-    if(rf->devices_started) {
-        subghz_devices_deinit();
-        rf->devices_started = false;
-    }
-    if(rf->power_started && furi_hal_power_is_otg_enabled())
-        furi_hal_power_disable_otg();
-    rf->power_started = false;
-}
-
 // The port's "cc1101_ext" device is an alias of the built-in chip and always
 // reports "connected", so there is no external module to find on the T-Embed.
-static bool rfextopen(Rf* rf) {
-    rf->ext_err = "nochip";
+bool rfexternal(Rf* rf) {
+    if(rf) rf->ext_err = "nochip";
     return false;
 }
 
-bool rfexternal(Rf* rf) {
-    bool ok;
-    if(!rf || rf->on || rf->awake) return false;
-    ok = rfextopen(rf);
-    rfextclose(rf);
-    return ok;
-}
-
 static bool rflisten(Rf* rf) {
-    float rssi;
     if(rf->limit == 0.0f) return false;
-    if(rf->external) {
-        subghz_devices_set_rx(rf->device);
-        furi_delay_ms(5);
-        rssi = subghz_devices_get_rssi(rf->device);
-        subghz_devices_idle(rf->device);
-    } else {
-        furi_hal_subghz_rx();
-        furi_delay_ms(5);
-        rssi = furi_hal_subghz_get_rssi();
-        furi_hal_subghz_idle();
-    }
+    furi_hal_subghz_rx();
+    furi_delay_ms(5);
+    float rssi = furi_hal_subghz_get_rssi();
+    furi_hal_subghz_idle();
     return rssi > rf->limit;
-}
-static bool rfstartext(Rf* rf) {
-    if(!rfextopen(rf)) return false;
-    subghz_devices_reset(rf->device);
-    subghz_devices_idle(rf->device);
-    subghz_devices_load_preset(
-        rf->device, FuriHalSubGhzPresetCustom, (uint8_t*)rf->regs);
-    (void)subghz_devices_set_frequency(rf->device, rf->hz);
-    if(rflisten(rf)) {
-        rf->busy = true;
-        rfextclose(rf);
-        return false;
-    }
-    rf->device->interconnect->flush_tx();
-    if(!subghz_devices_set_tx(rf->device)) {
-        rf->ext_err = "settx";
-        rfextclose(rf);
-        return false;
-    }
-    rf->on = subghz_devices_start_async_tx(rf->device, rfbit, rf);
-    if(!rf->on) {
-        rf->ext_err = "txstart";
-        rfextclose(rf);
-    }
-    return rf->on;
 }
 
 static bool rfstartint(Rf* rf) {
@@ -240,8 +294,13 @@ static bool rfstartint(Rf* rf) {
         return false;
     }
     rf->lock_decisions = 4800U;
-    rf->on = furi_hal_subghz_start_async_tx(rfbit, rf);
-    if(!rf->on) rf->int_err = "refused";
+    if(!rfopen(rf)) {
+        rf->int_err = "i2s";
+        return false;
+    }
+    txled(true);
+    rf->lit = true;
+    if(!rfkey(rf)) rf->int_err = "refused";
     return rf->on;
 }
 
@@ -254,13 +313,13 @@ bool rfstart(Rf* rf) {
     rf->awake = true;
     rf->drain = false;
     rf->lock_decisions = 4800U;
-    if(rf->selected != FmtxRadioInternal && rfstartext(rf)) {
-        txled(true);
-        return true;
-    }
-    if(rf->selected != FmtxRadioExternal && !rf->busy && rfstartint(rf)) {
-        txled(true);
-        return true;
+    rfexternal(rf);
+    if(rf->selected != FmtxRadioExternal) {
+        // Keep the screen off the shared SPI bus until the radio is set up.
+        rfhog(true);
+        bool on = rfstartint(rf);
+        rfhog(false);
+        if(on) return true;
     }
     rfstop(rf);
     return rf->on;
@@ -268,55 +327,33 @@ bool rfstart(Rf* rf) {
 
 bool rfresume(Rf* rf) {
     if(rf->on) return true;
-    if(!rf->awake) return false;
+    if(!rf->awake || !rf->i2s) return false;
     rf->drain = false;
-    if(rf->external) {
-        subghz_devices_idle(rf->device);
-        (void)subghz_devices_set_frequency(rf->device, rf->hz);
-        rf->device->interconnect->flush_tx();
-        if(subghz_devices_set_tx(rf->device))
-            rf->on = subghz_devices_start_async_tx(rf->device, rfbit, rf);
-    } else {
-        furi_hal_subghz_idle();
-        (void)furi_hal_subghz_set_frequency_and_path(rf->hz);
-        rf->on = furi_hal_subghz_start_async_tx(rfbit, rf);
-    }
-    txled(rf->on);
-
-    return rf->on;
+    furi_hal_subghz_idle();
+    (void)furi_hal_subghz_set_frequency_and_path(rf->hz);
+    if(!rf->lit) txled(true);
+    rf->lit = true;
+    return rfkey(rf);
 }
 
 void rfpause(Rf* rf) {
-    if(rf->on) {
-        if(rf->external)
-            subghz_devices_stop_async_tx(rf->device);
-        else
-            furi_hal_subghz_stop_async_tx();
-    }
-    rf->on = false;
-    if(rf->external)
-        subghz_devices_idle(rf->device);
-    else
-        furi_hal_subghz_idle();
+    rfunkey(rf);
     txled(false);
+    rf->lit = false;
 }
 
+// Only listens for a moment: the data stream and the LED stay as they are.
 bool rfbusy(Rf* rf) {
-    rfpause(rf);
+    rfunkey(rf);
     return rflisten(rf);
 }
+
 void rfstop(Rf* rf) {
-    if(rf->external) {
-        if(rf->on) subghz_devices_stop_async_tx(rf->device);
-        rf->on = false;
-        rfextclose(rf);
-    } else {
-        if(rf->on) furi_hal_subghz_stop_async_tx();
-        rf->on = false;
-        furi_hal_subghz_idle();
-        furi_hal_subghz_sleep();
-    }
+    rfunkey(rf);
+    rfclose(rf);
+    furi_hal_subghz_sleep();
     txled(false);
+    rf->lit = false;
     if(rf->awake) furi_hal_power_insomnia_exit();
     rf->awake = false;
 }
@@ -343,9 +380,7 @@ void rfend(Rf* rf) {
 }
 
 bool rfdone(const Rf* rf) {
-    return rf->drain &&
-           (rf->external ? rf->device->interconnect->is_async_complete_tx() :
-                           furi_hal_subghz_is_async_tx_complete());
+    return rf->drain && rf->complete;
 }
 
 bool rfdrain(Rf* rf, uint32_t timeout_ms) {
@@ -354,7 +389,7 @@ bool rfdrain(Rf* rf, uint32_t timeout_ms) {
     if(rfused(rf)) rf->prime = true;
     rfend(rf);
     at = furi_get_tick();
-    while(!rfdone(rf) && furi_get_tick() - at < furi_ms_to_ticks(timeout_ms))
+    while(!rfdone(rf) && !rf->quit && furi_get_tick() - at < furi_ms_to_ticks(timeout_ms))
         furi_delay_tick(1U);
     return rfdone(rf);
 }
@@ -376,7 +411,6 @@ void rfrst(Rf* rf) {
     rf->played_samples = 0;
     rf->sphase = 0;
     rf->err = 0;
-    rf->slot = 0;
     rf->bit = false;
 }
 
@@ -385,12 +419,6 @@ bool rfscanopen(Rf* rf) {
     memcpy(preset, fmtx_preset, sizeof(preset));
     for(size_t i = 0; i + 1 < sizeof(preset) && preset[i]; i += 2)
         if(preset[i] == CC1101_MDMCFG4) preset[i + 1] = 0xF6;
-    if(rf->selected != FmtxRadioInternal && rfextopen(rf)) {
-        subghz_devices_reset(rf->device);
-        subghz_devices_idle(rf->device);
-        subghz_devices_load_preset(rf->device, FuriHalSubGhzPresetCustom, preset);
-        return true;
-    }
     if(rf->selected == FmtxRadioExternal) return false;
     furi_hal_subghz_reset();
     furi_hal_subghz_idle();
@@ -398,28 +426,15 @@ bool rfscanopen(Rf* rf) {
     return true;
 }
 float rfscanread(Rf* rf, uint32_t hz) {
-    float rssi;
-    if(rf->external) {
-        subghz_devices_idle(rf->device);
-        subghz_devices_set_frequency(rf->device, hz);
-        subghz_devices_set_rx(rf->device);
-        furi_delay_ms(3);
-        rssi = subghz_devices_get_rssi(rf->device);
-    } else {
-        furi_hal_subghz_idle();
-        furi_hal_subghz_set_frequency_and_path(hz);
-        furi_hal_subghz_rx();
-        furi_delay_ms(3);
-        rssi = furi_hal_subghz_get_rssi();
-    }
-    return rssi;
+    UNUSED(rf);
+    furi_hal_subghz_idle();
+    furi_hal_subghz_set_frequency_and_path(hz);
+    furi_hal_subghz_rx();
+    furi_delay_ms(3);
+    return furi_hal_subghz_get_rssi();
 }
 void rfscanclose(Rf* rf) {
-    if(rf->external) {
-        subghz_devices_idle(rf->device);
-        rfextclose(rf);
-    } else {
-        furi_hal_subghz_idle();
-        furi_hal_subghz_sleep();
-    }
+    UNUSED(rf);
+    furi_hal_subghz_idle();
+    furi_hal_subghz_sleep();
 }

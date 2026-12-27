@@ -1021,6 +1021,7 @@ static int32_t worker(void* ctx) {
 static void stop(App* a) {
     if(!a->running) return;
     a->stop = true;
+    a->rf.quit = true;
     furi_thread_join(a->thread);
     furi_thread_free(a->thread);
     if(a->tx)
@@ -1088,6 +1089,8 @@ static void start(App* a) {
     }
     a->running = true;
     a->thread = furi_thread_alloc_ex("ArpDecode", stack, worker, a);
+    // Decoding must never hold up the wheel or the screen.
+    furi_thread_set_priority(a->thread, FuriThreadPriorityLow);
     furi_thread_start(a->thread);
 }
 
@@ -1278,18 +1281,24 @@ static void watch_channel(App* a) {
     bool playing = !a->paused && a->rf.on;
     if(!playing && !a->held) return;
     if(now - a->checked < furi_ms_to_ticks(playing ? 500 : 100)) return;
-    if(rfbusy(&a->rf)) {
+    // One short gap: the screen shares the SPI bus and must not get in between.
+    rfhog(true);
+    bool busy = rfbusy(&a->rf);
+    bool resume = !busy && (playing || ++a->clear >= 3);
+    bool on = resume && rfresume(&a->rf);
+    rfhog(false); // before stop(), which may wait for the SD card on the same bus
+    if(busy) {
+        if(a->rf.lit) rfledidle();
+        a->rf.lit = false;
         a->paused = a->held = true;
         a->clear = 0;
         a->status = "Busy - waiting";
-    } else if(playing || ++a->clear >= 3) {
-        if(rfresume(&a->rf)) {
-            a->paused = a->held = false;
-            a->status = a->rf.external ? "TX via external module" : "TX via internal radio";
-        } else {
-            stop(a);
-            a->status = "Radio resume failed";
-        }
+    } else if(on) {
+        a->paused = a->held = false;
+        a->status = "TX via internal radio";
+    } else if(resume) {
+        stop(a);
+        a->status = "Radio resume failed";
     }
     a->checked = furi_get_tick();
 }
@@ -1649,6 +1658,7 @@ int32_t audio_radio_app(void* p) {
     RawInput raw;
     InputMap keys = {0};
     bool run = true;
+    uint32_t drawn = 0;
     while(run) {
         bool got = furi_message_queue_get(
                        q, &raw, a->screen == Scanner && !a->scan.found ? 5 : 50) == FuriStatusOk;
@@ -1703,7 +1713,12 @@ int32_t audio_radio_app(void* p) {
         if(a->screen == Scanner && !a->scan.found) scan_step(&a->scan, &a->rf);
         alerts(a, was_running);
         furi_mutex_release(a->lock);
-        view_port_update(vp);
+        // A full redraw takes about 30 ms, so go easy on it while sound is running.
+        uint32_t now = furi_get_tick();
+        if(got || !a->running || now - drawn >= furi_ms_to_ticks(150)) {
+            view_port_update(vp);
+            drawn = now;
+        }
     }
     if(a->screen == Scanner) scan_stop(a);
     if(a->screen == Meter) meter_stop(a);

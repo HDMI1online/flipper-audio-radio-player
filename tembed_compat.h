@@ -11,12 +11,8 @@
 
 #define __DMB() __sync_synchronize()
 
-// The async TX calls are only reachable through the built-in radio's table.
+// The TX strobe is only reachable through the built-in radio's table.
 const SubGhzDeviceInterconnect* tembed_radio(void);
-#define furi_hal_subghz_start_async_tx(cb, ctx) \
-    tembed_radio()->start_async_tx((void*)(cb), (ctx))
-#define furi_hal_subghz_stop_async_tx() tembed_radio()->stop_async_tx()
-#define furi_hal_subghz_is_async_tx_complete() tembed_radio()->is_async_complete_tx()
 
 // Same ranges as furi_hal_subghz.c in the port. The firmware checks again when
 // a transmission starts, so it always has the last word.

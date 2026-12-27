@@ -3,7 +3,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
-#include <lib/subghz/devices/devices.h>
+#include <furi.h>
 
 #define RINGSZ 4096U
 
@@ -16,7 +16,6 @@ typedef enum {
 typedef struct {
     uint32_t hz;
     const uint8_t* regs;
-    const SubGhzDevice* device;
     volatile uint16_t head;
     volatile uint16_t tail;
     int16_t ring[RINGSZ];
@@ -29,15 +28,16 @@ typedef struct {
     int32_t err;
     uint8_t sphase;
     uint8_t sample_decisions;
-    uint8_t slot;
     volatile uint8_t gain;
     FmtxRadio selected;
     bool bit;
     bool awake;
     bool external;
-    bool devices_started;
-    bool device_started;
-    bool power_started;
+    bool lit;
+    volatile bool writing, ended, complete, quit;
+    void* i2s;
+    FuriThread* writer;
+    uint32_t routing;
     const char* ext_err;
     const char* int_err;
     float limit;
@@ -52,6 +52,7 @@ bool rfstart(Rf* rf);
 bool rfresume(Rf* rf);
 void rfpause(Rf* rf);
 bool rfbusy(Rf* rf);
+void rfhog(bool hog);
 bool rfscanopen(Rf* rf);
 float rfscanread(Rf* rf, uint32_t hz);
 void rfscanclose(Rf* rf);
