@@ -823,7 +823,7 @@ static void draw_screen(Canvas* c, App* a) {
         uint32_t real = (uint64_t)hz * 65536 / 26000000 * 26000000 / 65536;
         snprintf(t, sizeof(t), "Tunes %lu.%06lu", real / 1000000, real % 1000000);
         canvas_draw_str(c, 4, 54, t);
-        canvas_draw_str(c, 4, 63, "< > digit   up/down change");
+        canvas_draw_str(c, 4, 63, "Click: digit   Turn: change");
     } else if(a->screen == Play) {
         draw_play(c, a);
     } else {
@@ -1544,6 +1544,7 @@ static bool handle(App* a, InputKey k) {
     } else if(a->screen == Freq) {
         if(k == InputKeyLeft && a->digit) a->digit--;
         if(k == InputKeyRight && a->digit < 7) a->digit++;
+        if(k == InputKeyOk) a->digit = (a->digit + 1) % 8;
         uint32_t step = steps[a->digit];
         uint32_t* value = target(a);
         if(k == InputKeyUp && *value + step <= 999999990) *value += step;
@@ -1583,8 +1584,19 @@ static bool handle(App* a, InputKey k) {
             a->tab = (a->tab + (k == InputKeyLeft ? 4 : 1)) % 5;
             a->set_row = 0;
         }
-        if(k == InputKeyUp) a->set_row = (a->set_row + tab_count(a) - 1) % tab_count(a);
-        if(k == InputKeyDown) a->set_row = (a->set_row + 1) % tab_count(a);
+        // Turning past the end of a tab opens the next one, so the wheel reaches them all.
+        if(k == InputKeyUp) {
+            if(a->set_row) {
+                a->set_row--;
+            } else {
+                a->tab = (a->tab + 4) % 5;
+                a->set_row = tab_count(a) - 1;
+            }
+        }
+        if(k == InputKeyDown && ++a->set_row >= tab_count(a)) {
+            a->tab = (a->tab + 1) % 5;
+            a->set_row = 0;
+        }
         if(k == InputKeyOk) {
             int id = tab_rows[a->tab][a->set_row];
             if(id == 0) a->radio = (a->radio + 1) % 3;

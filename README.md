@@ -23,6 +23,8 @@ Copy `dist/audio_radio_player.fap` to `/ext/apps/Sub-GHz/` on the SD card, then 
 | Up / Down | Turn the wheel |
 | OK | Click the wheel |
 | Left / Right (digits, settings tabs, tune, skip/save in the scanner) | Press the wheel and turn |
+| Next settings tab | Also: keep turning past the last row (or back past the first) |
+| Next frequency digit | Also: click the wheel |
 | Back | Side button |
 | Hold Back (close the app from the menu) | Hold the side button |
 | Hold OK (sound mode; delete saved entries) | Hold the wheel (on the play screen: then release) |
@@ -38,6 +40,7 @@ Copy `dist/audio_radio_player.fap` to `/ext/apps/Sub-GHz/` on the SD card, then 
   `433.05-434.79` and `868.15-868.55` MHz. Everything else shows "TX blocked by region",
   including the North America and Rest of world presets. For another region, change
   `tembed_region_allowed()` in `tembed_compat.h` according to your own rules.
+- Settings tabs and frequency digits can also be reached without press + turn (see Controls).
 - After picking a file, turning the wheel also leaves the info screen (upstream: OK only).
 - **Transmit** sends the bit stream by I2S DMA instead of the firmware's async TX. That one runs an
   interrupt routine for every bit, too much next to the screen on the port's single 160 MHz core.
