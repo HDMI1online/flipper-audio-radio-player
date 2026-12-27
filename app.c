@@ -1528,10 +1528,10 @@ static bool handle(App* a, InputKey k) {
     } else if(a->screen == Credits) {
 
     } else if(a->screen == Info) {
-        if(k == InputKeyOk) {
-            if(!audio_supported(furi_string_get_cstr(a->path))) furi_string_reset(a->path);
-            a->screen = Menu;
-        }
+        // Turning the wheel leaves this screen too, otherwise the menu seems frozen.
+        if(!audio_supported(furi_string_get_cstr(a->path))) furi_string_reset(a->path);
+        a->screen = Menu;
+        if(k == InputKeyUp || k == InputKeyDown) return handle(a, k);
     } else if(a->screen == Freq) {
         if(k == InputKeyLeft && a->digit) a->digit--;
         if(k == InputKeyRight && a->digit < 7) a->digit++;
@@ -1664,7 +1664,13 @@ int32_t audio_radio_app(void* p) {
            (e.type == InputTypeShort ||
             (e.type == InputTypeRepeat &&
              !(a->screen == Play && e.key != InputKeyOk && e.key != InputKeyBack) &&
-             !(a->screen == SoundMenu && e.key == InputKeyRight))))
+             !(a->screen == SoundMenu && e.key == InputKeyRight)))) {
+            // The file browser and the keyboard take the input: forget held buttons.
+            bool dialog = e.key == InputKeyOk &&
+                          (a->screen == SoundMenu || a->screen == MorseMenu);
+            run = handle(a, e.key);
+            if(dialog) memset(&keys, 0, sizeof(keys));
+        } else if(got && a->screen == Info && e.type == InputTypeLong && e.key == InputKeyOk)
             run = handle(a, e.key);
         else if(got && a->screen == Menu && e.type == InputTypeLong && e.key == InputKeyBack)
             run = false;

@@ -38,6 +38,7 @@ Copy `dist/audio_radio_player.fap` to `/ext/apps/Sub-GHz/` on the SD card, then 
   `433.05-434.79` and `868.15-868.55` MHz. Everything else shows "TX blocked by region",
   including the North America and Rest of world presets. For another region, change
   `tembed_region_allowed()` in `tembed_compat.h` according to your own rules.
+- After picking a file, turning the wheel also leaves the info screen (upstream: OK only).
 - The preview plays 16-bit audio over I2S instead of 8-bit PWM.
 
 ## Building
