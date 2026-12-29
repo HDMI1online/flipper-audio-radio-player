@@ -242,15 +242,23 @@ void rfhog(bool hog) {
         furi_hal_spi_bus_unlock();
 }
 
+// LED ring colors as 0xRRGGBB, chosen in the settings.
+static uint32_t led_idle = 0x0000FF, led_tx = 0xFF6000;
+
 static void txled(bool on) {
-    if(on) {
-        furi_hal_light_set(LightBlue, 0);
-        furi_hal_light_set(LightGreen, 96);
-        furi_hal_light_set(LightRed, 255);
-    } else {
-        furi_hal_light_set(LightRed | LightGreen, 0);
-        furi_hal_light_set(LightBlue, 255);
-    }
+    uint32_t rgb = on ? led_tx : led_idle;
+    furi_hal_light_set(LightRed, rgb >> 16);
+    furi_hal_light_set(LightGreen, rgb >> 8 & 0xFF);
+    furi_hal_light_set(LightBlue, rgb & 0xFF);
+}
+
+void rfledcolors(uint32_t idle, uint32_t tx) {
+    led_idle = idle;
+    led_tx = tx;
+}
+
+void rfledtx(void) {
+    txled(true);
 }
 
 void rfledidle(void) {

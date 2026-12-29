@@ -33,7 +33,8 @@ typedef struct {
     char recent[5][256];
     FuriMutex* lock;
     bool low;
-    uint8_t ui[14];
+    uint8_t ui[17];
+    uint32_t led_shown, led_at;
     char messages[5][32];
     volatile bool restart;
     uint64_t seek_to;
@@ -111,14 +112,15 @@ static void favorites(App* a, bool write) {
         if(a->fav[i] > 999999990) a->fav[i] = 0;
 }
 
-static const uint8_t set_icons[7][8] = {
+static const uint8_t set_icons[8][8] = {
     {0x04, 0x04, 0x3E, 0x22, 0x3E, 0x2A, 0x2A, 0x3E},
     {0xFF, 0xFF, 0x7E, 0x3C, 0x18, 0x18, 0x18, 0x18},
     {0x08, 0x4C, 0xAF, 0xAF, 0xAF, 0xAF, 0x4C, 0x08},
     {0x0E, 0x11, 0x11, 0x11, 0x0E, 0x10, 0x20, 0x40},
     {0x3C, 0x42, 0xC1, 0xA1, 0x91, 0x85, 0x46, 0x3C},
     {0x7F, 0xDD, 0x9D, 0x81, 0xBD, 0xA5, 0xA5, 0xFF},
-    {0x3C, 0x42, 0x89, 0x89, 0xB9, 0x81, 0x42, 0x3C}};
+    {0x3C, 0x42, 0x89, 0x89, 0xB9, 0x81, 0x42, 0x3C},
+    {0x3C, 0x42, 0x42, 0x42, 0x24, 0x3C, 0x3C, 0x18}};
 static const uint8_t icon_globe[8] = {0x3C, 0x5A, 0xA5, 0xFF, 0xA5, 0xFF, 0x5A, 0x3C};
 static const uint8_t icon_pencil[8] = {0x60, 0xF0, 0x78, 0x3C, 0x1E, 0x0F, 0x07, 0x03};
 static const uint8_t icon_star[8] = {0x18, 0x18, 0xFF, 0x7E, 0x3C, 0x7E, 0x66, 0xC3};
@@ -351,10 +353,26 @@ typedef struct {
 
 #define UI_PATH APP_DATA_PATH("menu.bin")
 
+// LED ring: ui[14] color when idle, ui[15] color while transmitting, ui[16] brightness.
+static const struct {
+    const char* name;
+    uint8_t r, g, b;
+} led_colors[] = {
+    {"Off", 0, 0, 0},       {"Blue", 0, 0, 255},    {"Cyan", 0, 255, 255},
+    {"Green", 0, 255, 0},   {"Yellow", 255, 200, 0}, {"Orange", 255, 96, 0},
+    {"Red", 255, 0, 0},     {"Pink", 255, 0, 96},   {"Purple", 140, 0, 255},
+    {"White", 255, 255, 255}};
+static const uint8_t led_levels[] = {5, 15, 40, 100};
+#define LED_COLORS 10
+#define LED_LEVELS 4
+#define LED_IDLE 1
+#define LED_TX 5
+#define LED_LEVEL 3
+
 static void ui_io(App* a, bool write) {
     Storage* storage = furi_record_open(RECORD_STORAGE);
     File* f = storage_file_alloc(storage);
-    uint8_t data[14];
+    uint8_t data[17]; // older files are shorter: the rest keeps its default
     memcpy(data, a->ui, sizeof(data));
     if(storage_file_open(
            f, UI_PATH, write ? FSAM_WRITE : FSAM_READ,
@@ -362,9 +380,10 @@ static void ui_io(App* a, bool write) {
         if(write)
             storage_file_write(f, data, sizeof(data));
         else if(storage_file_read(f, data, sizeof(data)) >= 4) {
-            static const uint8_t max[14] = {5, 1, 1, 1, 1, 2, 1, 1, 1, 3, 1, 1, 1, 1};
+            static const uint8_t max[17] = {5, 1, 1, 1, 1, 2, 1, 1, 1, 3, 1, 1, 1, 1,
+                                            LED_COLORS - 1, LED_COLORS - 1, LED_LEVELS - 1};
             bool valid = true;
-            for(int i = 0; i < 14; i++)
+            for(int i = 0; i < 17; i++)
                 if(data[i] > max[i]) valid = false;
             if(valid) memcpy(a->ui, data, sizeof(data));
         }
@@ -600,12 +619,12 @@ static void draw_play(Canvas* c, App* a) {
     canvas_draw_str(c, 13, 62, a->status);
 }
 
-static const uint8_t tab_rows[5][6] = {
-    {1, 2, 8, 13, 14, 19}, {0, 3, 4, 6}, {7, 9, 10, 11, 12}, {20, 21, 22, 23, 24},
+static const uint8_t tab_rows[5][8] = {
+    {1, 2, 8, 13, 14, 19}, {0, 3, 4, 6}, {7, 9, 25, 26, 27, 10, 11, 12}, {20, 21, 22, 23, 24},
     {5, 15, 16, 17, 18}};
 
 static int tab_count(App* a) {
-    if(a->tab == 2) return a->ui[0] == 2 ? 5 : 2;
+    if(a->tab == 2) return a->ui[0] == 2 ? 8 : 5;
     if(a->tab == 3) return a->ui[9] == 3 ? 5 : 1;
     return a->tab == 0 ? 6 : a->tab == 1 ? 4 : 5;
 }
@@ -828,7 +847,7 @@ static void draw_screen(Canvas* c, App* a) {
         draw_play(c, a);
     } else {
         static const char* const radios[] = {"Auto", "External", "Internal"};
-        static char rows[25][32];
+        static char rows[28][32];
         snprintf(rows[0], 32, "Radio: %s", radios[a->radio]);
         snprintf(rows[1], 32, "Sound: %s", a->tone == 0 ? "Flat" : a->tone == 1 ? "Voice" : "Bass boost");
         snprintf(rows[2], 32, "Audio gain: %u/8", a->gain);
@@ -864,8 +883,11 @@ static void draw_screen(Canvas* c, App* a) {
         snprintf(rows[20], 32, "HUD: %s", huds[a->ui[9]]);
         for(int i = 0; i < 4; i++)
             snprintf(rows[21 + i], 32, "%s: %s", parts[i], a->ui[10 + i] ? "Show" : "Hide");
-        static const uint8_t set_map[25] = {0, 1, 2, 3, 4, 5, 6, 0, 2, 3, 3, 3, 3,
-                                            6, 6, 0, 4, 5, 3, 2, 0, 3, 0, 6, 6};
+        snprintf(rows[25], 32, "LED idle: %s", led_colors[a->ui[14]].name);
+        snprintf(rows[26], 32, "LED transmit: %s", led_colors[a->ui[15]].name);
+        snprintf(rows[27], 32, "LED brightness: %u%%", led_levels[a->ui[16]]);
+        static const uint8_t set_map[28] = {0, 1, 2, 3, 4, 5, 6, 0, 2, 3, 3, 3, 3,
+                                            6, 6, 0, 4, 5, 3, 2, 0, 3, 0, 6, 6, 7, 7, 7};
         static const char* const tabs[] = {"Audio", "Radio", "Look", "HUD", "Sys"};
         for(int i = 0; i < 5; i++) {
             if(i == a->tab) {
@@ -1409,8 +1431,33 @@ static void apply_screen(App* a) {
     a->enforced = want;
 }
 
+static uint32_t led_rgb(const App* a, int color) {
+    uint32_t level = led_levels[a->ui[16]];
+    return led_colors[color].r * level / 100 << 16 | led_colors[color].g * level / 100 << 8 |
+           led_colors[color].b * level / 100;
+}
+
+// Sets the ring outside of a transmission. On its settings row the transmit color is
+// shown as a preview. Repeated at most once a second, because the firmware puts its own
+// color back when the ring wakes up from its timeout.
+static void led_show(App* a) {
+    uint32_t idle = led_rgb(a, a->ui[14]), tx = led_rgb(a, a->ui[15]);
+    rfledcolors(idle, tx);
+    if(a->rf.lit) return;
+    bool preview = a->screen == Settings && tab_rows[a->tab][a->set_row] == 26;
+    uint32_t want = preview ? tx : idle, now = furi_get_tick();
+    if(a->led_at && want == a->led_shown && now - a->led_at < furi_ms_to_ticks(1000)) return;
+    a->led_shown = want;
+    a->led_at = now;
+    if(preview)
+        rfledtx();
+    else
+        rfledidle();
+}
+
 static void defaults(App* a) {
-    static const uint8_t ui[14] = {0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1};
+    static const uint8_t ui[17] = {0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1,
+                                   LED_IDLE, LED_TX, LED_LEVEL};
     memcpy(a->ui, ui, sizeof(a->ui));
     a->radio = FmtxRadioAuto;
     a->tone = 1;
@@ -1612,7 +1659,9 @@ static bool handle(App* a, InputKey k) {
             if(id == 17) defaults(a);
             if(id == 19) a->ui[8] = !a->ui[8];
             if(id == 20) a->ui[9] = (a->ui[9] + 1) % 4;
-            if(id > 20) a->ui[id - 11] = !a->ui[id - 11];
+            if(id > 20 && id < 25) a->ui[id - 11] = !a->ui[id - 11];
+            if(id == 25 || id == 26) a->ui[id - 11] = (a->ui[id - 11] + 1) % LED_COLORS;
+            if(id == 27) a->ui[16] = (a->ui[16] + 1) % LED_LEVELS;
             apply_screen(a);
             if(id == 2) a->gain = a->gain % 8 + 1;
             a->saved = "";
@@ -1670,7 +1719,11 @@ int32_t audio_radio_app(void* p) {
     load(a);
     a->ui[1] = a->ui[3] = 1;
     a->ui[10] = a->ui[11] = a->ui[12] = a->ui[13] = 1;
+    a->ui[14] = LED_IDLE;
+    a->ui[15] = LED_TX;
+    a->ui[16] = LED_LEVEL;
     ui_io(a, false);
+    led_show(a);
     apply_screen(a);
     favorites(a, false);
     recent_io(a, false);
@@ -1739,6 +1792,7 @@ int32_t audio_radio_app(void* p) {
         if(a->running && a->done) stop(a);
         watch_channel(a);
         alerts(a, was_running);
+        if(got) led_show(a);
         furi_mutex_release(a->lock);
         // Measuring takes time. Only this thread changes the screen, so the display
         // does not have to wait for it.

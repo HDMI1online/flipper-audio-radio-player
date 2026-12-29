@@ -46,6 +46,9 @@ Copy `dist/audio_radio_player.fap` to `/ext/apps/Sub-GHz/` on the SD card, then 
   interrupt routine for every bit, too much next to the screen on the port's single 160 MHz core.
 - The screen redraws after input and otherwise only 1 to 7 times per second, because a full redraw
   is slow on the shared SPI bus (upstream: 20 times per second).
+- **LED ring** (new): *Settings > Look* sets the color when idle, the color while transmitting, and
+  the brightness. *Off* turns the ring off. If the firmware's own LED setting uses an animated
+  effect (such as Rainbow), that effect overrides these colors: set it to *Solid* or *Off*.
 - The preview plays 16-bit audio over I2S instead of 8-bit PWM.
 
 ## Building
