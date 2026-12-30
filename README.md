@@ -16,6 +16,7 @@ It runs on the unmodified v2.0.0 firmware. It is not for a real Flipper Zero, an
 - Play WAV and MP3 files on the speaker, or transmit them as FM audio with the built-in CC1101
 - Text to Morse, playlists, repeat, start delay and a transmit timer
 - Channel scanner and signal meter
+- Walkie-talkie: listen and talk on FM channels (beta, see below)
 - Adjustable menu, play screen and LED ring colors
 
 **Status:** experimental. Tested in a PC simulator; not every feature has been checked on the
@@ -42,6 +43,25 @@ device.
 | Hold OK (sound mode; delete saved entries) | Hold the wheel (on the play screen: then release) |
 | Hold Up / Down (speed) | Play screen: hold the wheel 0.5 s, then turn |
 | Hold Left / Right (10 s skip) | Play screen: hold the side button 0.5 s, then turn. In the preview, press + turn also works |
+
+## Walkie-Talkie (new)
+Listen and talk on FM walkie-talkie channels, one direction at a time.
+
+| Action | Control |
+|---|---|
+| Talk | Hold the wheel, speak, let go |
+| Channel (LPD, PMR, FRS/GMRS) | Turn the wheel |
+| Any other frequency | Set it in *Select Frequency* first |
+| Speaker volume | *Settings > Audio > Audio gain* |
+| Signal strength that turns the speaker on | *Settings > Radio > Walkie squelch* |
+
+- The CC1101 is a data chip without an audio output. Received speech is rebuilt from a one-bit
+  signal, so it sounds harsh and needs a good signal.
+- *Busy stop* and *TX timer* apply here too. Talking keeps to the region limits below; listening
+  works on every channel.
+- The app sends no CTCSS/DCS tone. Turn the privacy code off on the other radio, or it stays silent.
+- **Beta:** tested in a simulator only so far. Download it from the
+  [releases page](https://github.com/HDMI1online/flipper-audio-radio-player/releases) (pre-release).
 
 ## Differences from the original
 - **External CC1101:** not available. The port firmware's "external" radio is an alias of the
@@ -76,6 +96,7 @@ idf.py -B build_t_embed -DFLIPPER_BOARD=lilygo_t_embed_cc1101 -DIDF_TARGET=esp32
 |---|---|
 | `tembed_compat.*` | New: replaces firmware functions that v2.0.0 does not export to apps |
 | `tembed_input.*` | New: maps wheel and side button to the Flipper's buttons |
+| `voice.*` | New: walkie-talkie audio, microphone and receiver through I2S DMA |
 | `preview.c` | Rewritten for the I2S speaker |
 | `fmtx_rf.c` | External module removed, built-in radio reached through its device table |
 | `app.c`, `scan.c`, `sound.c` | Small adaptations; larger decoder stacks, LED off on exit |

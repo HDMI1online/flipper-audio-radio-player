@@ -80,3 +80,22 @@ void scan_step(Scan* s, Rf* rf) {
         s->found = best >= -70.0f && !ignored(s, s->hz);
     }
 }
+
+uint32_t scan_neighbor(uint32_t hz, bool up) {
+    const Scan walkie = {0};
+    char name[16];
+    uint32_t best = 0, end = 0;
+    for(uint32_t i = 0; i < count(&walkie); i++) {
+        uint32_t at = channel(&walkie, i, name);
+        if((up ? at > hz : at < hz) && (!best || (up ? at < best : at > best))) best = at;
+        if(!end || (up ? at < end : at > end)) end = at; // other end of the list
+    }
+    return best ? best : end;
+}
+
+void scan_name(uint32_t hz, char* name) {
+    const Scan walkie = {0};
+    for(uint32_t i = 0; i < count(&walkie); i++)
+        if(channel(&walkie, i, name) == hz) return;
+    name[0] = 0;
+}

@@ -9,8 +9,11 @@
 #include <gui/modules/text_input.h>
 #include <notification/notification_messages.h>
 #include <math.h>
+#include <boards/board.h>
+#include <soc/gpio_reg.h>
 #include "sound.h"
 #include "scan.h"
+#include "voice.h"
 #include "audio.h"
 #include "preview.h"
 #include "dsp.h"
@@ -18,7 +21,7 @@
 #include "tembed_compat.h"
 #include "tembed_input.h"
 
-typedef enum { Menu, Info, Freq, Play, Settings, Credits, FreqMenu, Regions, Channels, Saved, SoundMenu, ScanMenu, Scanner, ScanRegions, RangeMenu, Recent, MorseList, Meter, MorseMenu } Screen;
+typedef enum { Menu, Info, Freq, Play, Settings, Credits, FreqMenu, Regions, Channels, Saved, SoundMenu, ScanMenu, Scanner, ScanRegions, RangeMenu, Recent, MorseList, Meter, MorseMenu, Walkie } Screen;
 
 typedef struct {
     Screen screen;
@@ -33,8 +36,14 @@ typedef struct {
     char recent[5][256];
     FuriMutex* lock;
     bool low;
-    uint8_t ui[17];
+    uint8_t ui[18];
     uint32_t led_shown, led_at;
+    struct {
+        bool listening, talking, armed, open;
+        uint32_t pressed, since, checked, heard;
+        const char* note;
+        char name[16];
+    } walkie;
     char messages[5][32];
     volatile bool restart;
     uint64_t seek_to;
@@ -69,7 +78,9 @@ typedef struct {
 } App;
 
 static const char* const menu[] = {
-    "Select Sound", "Select Frequency", "Audio Preview", "Transmit", "Listen", "Settings", "Credits"};
+    "Select Sound", "Select Frequency", "Audio Preview", "Transmit", "Listen", "Walkie-Talkie",
+    "Settings", "Credits"};
+#define MENU_COUNT 8
 
 static const uint32_t steps[] = {100000000, 10000000, 1000000, 100000, 10000, 1000, 100, 10};
 
@@ -364,6 +375,9 @@ static const struct {
     {"White", 255, 255, 255}};
 static const uint8_t led_levels[] = {5, 15, 40, 100};
 #define LED_COLORS 10
+// ui[17]: signal strength from which the walkie-talkie turns the speaker on.
+static const int8_t squelches[] = {0, -100, -90, -80};
+#define SQUELCH 2
 #define LED_LEVELS 4
 #define LED_IDLE 1
 #define LED_TX 5
@@ -372,7 +386,7 @@ static const uint8_t led_levels[] = {5, 15, 40, 100};
 static void ui_io(App* a, bool write) {
     Storage* storage = furi_record_open(RECORD_STORAGE);
     File* f = storage_file_alloc(storage);
-    uint8_t data[17]; // older files are shorter: the rest keeps its default
+    uint8_t data[18]; // older files are shorter: the rest keeps its default
     memcpy(data, a->ui, sizeof(data));
     if(storage_file_open(
            f, UI_PATH, write ? FSAM_WRITE : FSAM_READ,
@@ -380,10 +394,10 @@ static void ui_io(App* a, bool write) {
         if(write)
             storage_file_write(f, data, sizeof(data));
         else if(storage_file_read(f, data, sizeof(data)) >= 4) {
-            static const uint8_t max[17] = {5, 1, 1, 1, 1, 2, 1, 1, 1, 3, 1, 1, 1, 1,
-                                            LED_COLORS - 1, LED_COLORS - 1, LED_LEVELS - 1};
+            static const uint8_t max[18] = {5, 1, 1, 1, 1, 2, 1, 1, 1, 3, 1, 1, 1, 1,
+                                            LED_COLORS - 1, LED_COLORS - 1, LED_LEVELS - 1, 3};
             bool valid = true;
-            for(int i = 0; i < 17; i++)
+            for(int i = 0; i < 18; i++)
                 if(data[i] > max[i]) valid = false;
             if(valid) memcpy(a->ui, data, sizeof(data));
         }
@@ -620,13 +634,13 @@ static void draw_play(Canvas* c, App* a) {
 }
 
 static const uint8_t tab_rows[5][8] = {
-    {1, 2, 8, 13, 14, 19}, {0, 3, 4, 6}, {7, 9, 25, 26, 27, 10, 11, 12}, {20, 21, 22, 23, 24},
+    {1, 2, 8, 13, 14, 19}, {0, 3, 4, 28, 6}, {7, 9, 25, 26, 27, 10, 11, 12}, {20, 21, 22, 23, 24},
     {5, 15, 16, 17, 18}};
 
 static int tab_count(App* a) {
     if(a->tab == 2) return a->ui[0] == 2 ? 8 : 5;
     if(a->tab == 3) return a->ui[9] == 3 ? 5 : 1;
-    return a->tab == 0 ? 6 : a->tab == 1 ? 4 : 5;
+    return a->tab == 0 ? 6 : 5;
 }
 
 static const uint8_t moving[7][3][8] = {
@@ -638,10 +652,15 @@ static const uint8_t moving[7][3][8] = {
     {{0x18, 0x5A, 0x3C, 0xE7, 0xE7, 0x3C, 0x5A, 0x18}, {0x06, 0x76, 0xBC, 0x66, 0x66, 0x3D, 0x6E, 0x60}, {0x18, 0x5A, 0x3C, 0xE7, 0xE7, 0x3C, 0x5A, 0x18}},
     {{0x3C, 0x42, 0x99, 0x81, 0x99, 0x99, 0x42, 0x3C}, {0x3C, 0x5A, 0x81, 0x99, 0x99, 0x81, 0x42, 0x3C}, {0x3C, 0x42, 0x99, 0x81, 0x99, 0x99, 0x42, 0x3C}}};
 
+// The artwork has no picture of its own for the walkie-talkie: it shares the radio (3).
+static int menu_art(int i) {
+    return i < 5 ? i : i == 5 ? 3 : i - 1;
+}
+
 static const uint8_t* menu_icon(int i) {
     static uint8_t frame[8];
     static const uint8_t wave[8] = {3, 1, 0, 1, 3, 5, 6, 5};
-    if(i != 1) return moving[i][(furi_get_tick() / furi_ms_to_ticks(300)) % 3];
+    if(i != 1) return moving[menu_art(i)][(furi_get_tick() / furi_ms_to_ticks(300)) % 3];
     uint32_t phase = furi_get_tick() / furi_ms_to_ticks(120);
     memset(frame, 0, sizeof(frame));
     for(int col = 0; col < 8; col++) {
@@ -702,25 +721,27 @@ static bool draw_alternate(Canvas* c, App* a) {
         }
     } else if(a->ui[0] == 4) {
         canvas_set_font(c, FontKeyboard);
-        for(int i = 0; i < 7; i++) {
+        int first = a->cursor > 6 ? 1 : 0;
+        for(int i = first; i < first + 7; i++) {
+            int y = (i - first) * 8;
             if(i == a->cursor) {
-                canvas_draw_box(c, 0, i * 8, 128, 8);
+                canvas_draw_box(c, 0, y, 128, 8);
                 canvas_set_color(c, ColorWhite);
             }
-            canvas_draw_str(c, 4, i * 8 + 7, menu[i]);
+            canvas_draw_str(c, 4, y + 7, menu[i]);
             canvas_set_color(c, ColorBlack);
         }
         canvas_draw_str(c, 4, 64, t);
         canvas_set_font(c, FontSecondary);
     } else if(a->ui[0] == 5) {
         canvas_draw_xbm(
-            c, 44, 1, 40, 30, big_art[a->cursor][(furi_get_tick() / furi_ms_to_ticks(250)) % 3]);
+            c, 44, 1, 40, 30, big_art[menu_art(a->cursor)][(furi_get_tick() / furi_ms_to_ticks(250)) % 3]);
         canvas_draw_str(c, 8, 20, "<");
         canvas_draw_str(c, 116, 20, ">");
         canvas_set_font(c, FontPrimary);
         canvas_draw_str_aligned(c, 64, 47, AlignCenter, AlignBottom, menu[a->cursor]);
         canvas_set_font(c, FontSecondary);
-        for(int i = 0; i < 7; i++) canvas_draw_box(c, 44 + i * 6, i == a->cursor ? 49 : 51, 3, i == a->cursor ? 4 : 1);
+        for(int i = 0; i < MENU_COUNT; i++) canvas_draw_box(c, 41 + i * 6, i == a->cursor ? 49 : 51, 3, i == a->cursor ? 4 : 1);
         canvas_draw_str_aligned(c, 64, 63, AlignCenter, AlignBottom, t);
     } else {
         return false;
@@ -737,7 +758,7 @@ static bool draw_alternate(Canvas* c, App* a) {
 static void draw_menu(Canvas* c, App* a) {
     if(draw_alternate(c, a)) return;
     static const char* const brief[] = {
-        "Sound", "Freq", "Preview", "Send", "Listen", "Settings", "Credits"};
+        "Sound", "Freq", "Preview", "Send", "Listen", "Walkie", "Settings", "Credits"};
     uint8_t style = a->ui[0];
     bool icons_on = style != 2 || a->ui[1];
     bool frame = style == 2 && a->ui[2];
@@ -745,7 +766,7 @@ static void draw_menu(Canvas* c, App* a) {
     bool hint = a->hint && furi_get_tick() - a->hint < furi_ms_to_ticks(1500);
     int rows = footer ? 5 : 7;
     int first = a->cursor >= rows ? a->cursor - rows + 1 : 0;
-    for(int i = 0; i < 7; i++) {
+    for(int i = 0; i < MENU_COUNT; i++) {
         int x = 0, y = (i - first) * 9, w = 128, h = 9;
         if(style == 1) {
             x = (i / 4) * 64;
@@ -780,12 +801,44 @@ static void draw_menu(Canvas* c, App* a) {
     canvas_draw_str(c, 2, 63, t);
 }
 
+static void draw_walkie(Canvas* c, App* a) {
+    char t[40];
+    canvas_draw_str(c, 2, 9, "Walkie-Talkie");
+    canvas_draw_str_aligned(c, 126, 9, AlignRight, AlignBottom, a->walkie.name);
+    canvas_draw_line(c, 0, 11, 127, 11);
+    canvas_set_font(c, FontBigNumbers);
+    snprintf(t, sizeof(t), "%lu.%05lu", a->hz / 1000000, (a->hz % 1000000) / 10);
+    canvas_draw_str_aligned(c, 64, 28, AlignCenter, AlignBottom, t);
+    canvas_set_font(c, FontSecondary);
+    // Left: what happens now. Right: signal while listening, own voice while talking.
+    int width;
+    if(a->walkie.talking) {
+        uint32_t sec = (furi_get_tick() - a->walkie.since) / furi_ms_to_ticks(1000);
+        snprintf(t, sizeof(t), "TALK %lu s", sec);
+        width = voice_level();
+        canvas_draw_box(c, 0, 32, 56, 11);
+        canvas_set_color(c, ColorWhite);
+        canvas_draw_str_aligned(c, 28, 41, AlignCenter, AlignBottom, t);
+        canvas_set_color(c, ColorBlack);
+    } else {
+        width = CLAMP((int)a->meter + 120, 100, 0);
+        canvas_draw_str(c, 2, 41, a->walkie.open ? "Receiving" : "Listening");
+    }
+    canvas_draw_frame(c, 60, 33, 66, 9);
+    canvas_draw_box(c, 61, 34, width * 64 / 100, 7);
+    canvas_draw_str(c, 2, 52, a->walkie.note);
+    canvas_draw_line(c, 0, 54, 127, 54);
+    canvas_draw_str(c, 2, 63, a->walkie.talking ? "Let go: listen" : "Hold: talk   Turn: channel");
+}
+
 static void draw_screen(Canvas* c, App* a) {
     char t[64];
     canvas_clear(c);
     canvas_set_font(c, FontSecondary);
     if(a->screen == Menu) {
         draw_menu(c, a);
+    } else if(a->screen == Walkie) {
+        draw_walkie(c, a);
     } else if(a->screen == Meter) {
         char t[40];
         canvas_draw_str(c, 2, 10, "Signal meter");
@@ -847,7 +900,7 @@ static void draw_screen(Canvas* c, App* a) {
         draw_play(c, a);
     } else {
         static const char* const radios[] = {"Auto", "External", "Internal"};
-        static char rows[28][32];
+        static char rows[29][32];
         snprintf(rows[0], 32, "Radio: %s", radios[a->radio]);
         snprintf(rows[1], 32, "Sound: %s", a->tone == 0 ? "Flat" : a->tone == 1 ? "Voice" : "Bass boost");
         snprintf(rows[2], 32, "Audio gain: %u/8", a->gain);
@@ -886,8 +939,12 @@ static void draw_screen(Canvas* c, App* a) {
         snprintf(rows[25], 32, "LED idle: %s", led_colors[a->ui[14]].name);
         snprintf(rows[26], 32, "LED transmit: %s", led_colors[a->ui[15]].name);
         snprintf(rows[27], 32, "LED brightness: %u%%", led_levels[a->ui[16]]);
-        static const uint8_t set_map[28] = {0, 1, 2, 3, 4, 5, 6, 0, 2, 3, 3, 3, 3,
-                                            6, 6, 0, 4, 5, 3, 2, 0, 3, 0, 6, 6, 7, 7, 7};
+        if(a->ui[17])
+            snprintf(rows[28], 32, "Walkie squelch: %d", squelches[a->ui[17]]);
+        else
+            snprintf(rows[28], 32, "Walkie squelch: Off");
+        static const uint8_t set_map[29] = {0, 1, 2, 3, 4, 5, 6, 0, 2, 3, 3, 3, 3,
+                                            6, 6, 0, 4, 5, 3, 2, 0, 3, 0, 6, 6, 7, 7, 7, 2};
         static const char* const tabs[] = {"Audio", "Radio", "Look", "HUD", "Sys"};
         for(int i = 0; i < 5; i++) {
             if(i == a->tab) {
@@ -1456,8 +1513,8 @@ static void led_show(App* a) {
 }
 
 static void defaults(App* a) {
-    static const uint8_t ui[17] = {0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1,
-                                   LED_IDLE, LED_TX, LED_LEVEL};
+    static const uint8_t ui[18] = {0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1,
+                                   LED_IDLE, LED_TX, LED_LEVEL, SQUELCH};
     memcpy(a->ui, ui, sizeof(a->ui));
     a->radio = FmtxRadioAuto;
     a->tone = 1;
@@ -1493,6 +1550,132 @@ static void alerts(App* a, bool was_running) {
     a->was_found = found;
 }
 
+static void walkie_listen(App* a) {
+    a->meter = -120.0f;
+    if(!furi_hal_subghz_is_frequency_valid(a->hz)) {
+        a->walkie.note = "Not supported by CC1101";
+        return;
+    }
+    rfvoiceopen(a->hz);
+    a->walkie.listening = voice_listen();
+    if(!a->walkie.listening) a->walkie.note = "Audio input not available";
+    voice_gain(a->gain);
+    a->walkie.open = false;
+    a->walkie.checked = furi_get_tick();
+}
+
+static void walkie_mute(App* a) {
+    voice_stop();
+    a->walkie.listening = a->walkie.open = false;
+    furi_hal_subghz_idle();
+}
+
+static void walkie_talk(App* a) {
+    a->walkie.armed = false; // the button has to be released before the next try
+    a->walkie.note = "";
+    const char* state = freq_state(a->hz);
+    if(strcmp(state, "TX allowed")) {
+        a->walkie.note = state;
+        return;
+    }
+    walkie_mute(a);
+    rfinit(&a->rf, a->hz);
+    rfhold(&a->rf, 6);
+    rfselect(&a->rf, a->radio);
+    a->rf.limit = limits[a->busy];
+    a->rf.prebuffer = 400; // 50 ms
+    if(!rfstart(&a->rf)) {
+        a->walkie.note = a->rf.busy ? "Channel busy" : "Radio failed";
+    } else if(!voice_talk(&a->rf)) {
+        rfstop(&a->rf);
+        a->walkie.note = "Microphone not available";
+    } else {
+        a->walkie.talking = true;
+        a->walkie.since = furi_get_tick();
+        return;
+    }
+    walkie_listen(a);
+}
+
+static void walkie_untalk(App* a) {
+    voice_stop();
+    rfdrain(&a->rf, 250); // the last words are still on their way
+    rfstop(&a->rf);
+    a->walkie.talking = false;
+}
+
+static void walkie_start(App* a) {
+    memset(&a->walkie, 0, sizeof(a->walkie));
+    a->walkie.note = "";
+    scan_name(a->hz, a->walkie.name);
+    rfinit(&a->rf, a->hz);
+    walkie_listen(a);
+    a->screen = Walkie;
+}
+
+static void walkie_stop(App* a) {
+    if(a->walkie.talking) walkie_untalk(a);
+    walkie_mute(a);
+    furi_hal_subghz_sleep();
+    a->screen = Menu;
+}
+
+static void walkie_key(App* a, InputKey k) {
+    if(k == InputKeyBack) {
+        walkie_stop(a);
+    } else if((k == InputKeyUp || k == InputKeyDown) && !a->walkie.talking) {
+        a->hz = scan_neighbor(a->hz, k == InputKeyDown);
+        scan_name(a->hz, a->walkie.name);
+        voice_open(false);
+        a->walkie.open = false;
+        a->walkie.note = "";
+        a->meter = -120.0f;
+        a->walkie.checked = furi_get_tick();
+        if(a->walkie.listening)
+            rfvoicetune(a->hz);
+        else
+            walkie_listen(a);
+    }
+}
+
+// Called all the time while the screen is open. Returns true if the display changes.
+static bool walkie_tick(App* a) {
+    uint32_t now = furi_get_tick();
+    // Read the wheel button directly: the input service reports a hold only after 500 ms.
+    bool down = !(REG_READ(GPIO_IN_REG) >> BOARD_PIN_ENCODER_BTN & 1);
+    if(!down) {
+        a->walkie.armed = true;
+        a->walkie.pressed = 0;
+    } else if(!a->walkie.pressed) {
+        a->walkie.pressed = now;
+    }
+    if(a->walkie.talking) {
+        bool late = a->timer && now - a->walkie.since >= furi_ms_to_ticks(timers[a->timer] * 1000);
+        if(down && !late) return false;
+        walkie_untalk(a);
+        if(late) a->walkie.note = "Time limit reached";
+        walkie_listen(a);
+        return true;
+    }
+    if(down && a->walkie.armed && now - a->walkie.pressed >= furi_ms_to_ticks(50)) {
+        walkie_talk(a);
+        return true;
+    }
+    if(!a->walkie.listening || now - a->walkie.checked < furi_ms_to_ticks(80)) return false;
+    a->walkie.checked = now;
+    a->meter = furi_hal_subghz_get_rssi();
+    int limit = squelches[a->ui[17]];
+    // Opens at the limit, closes 4 dB below it after a moment, so weak signals do not chop.
+    if(!limit || a->meter >= limit) a->walkie.heard = now;
+    bool open = !limit || a->meter >= limit ||
+                (a->walkie.open && (a->meter >= limit - 4 ||
+                                    now - a->walkie.heard < furi_ms_to_ticks(250)));
+    if(open == a->walkie.open) return false;
+    a->walkie.open = open;
+    voice_open(open);
+    return true;
+}
+
 static bool handle(App* a, InputKey k) {
     if(a->screen == Menu) {
         if(k == InputKeyBack) {
@@ -1500,14 +1683,14 @@ static bool handle(App* a, InputKey k) {
             return true;
         }
         if(a->ui[0] == 5 && (k == InputKeyLeft || k == InputKeyRight)) {
-            a->cursor = (a->cursor + (k == InputKeyLeft ? 6 : 1)) % 7;
+            a->cursor = (a->cursor + (k == InputKeyLeft ? MENU_COUNT - 1 : 1)) % MENU_COUNT;
         }
         if(a->ui[0] == 1 && (k == InputKeyLeft || k == InputKeyRight)) {
             uint8_t other = a->cursor < 4 ? a->cursor + 4 : a->cursor - 4;
-            if(other < 7) a->cursor = other;
+            if(other < MENU_COUNT) a->cursor = other;
         }
-        if(k == InputKeyUp) a->cursor = (a->cursor + 6) % 7;
-        if(k == InputKeyDown) a->cursor = (a->cursor + 1) % 7;
+        if(k == InputKeyUp) a->cursor = (a->cursor + MENU_COUNT - 1) % MENU_COUNT;
+        if(k == InputKeyDown) a->cursor = (a->cursor + 1) % MENU_COUNT;
         if(k != InputKeyOk) return true;
         if(a->cursor == 0) {
             a->screen = SoundMenu;
@@ -1520,8 +1703,9 @@ static bool handle(App* a, InputKey k) {
         else if(a->cursor == 4) {
             a->screen = ScanMenu;
             a->sel = 0;
-        } else if(a->cursor == 5) a->screen = Settings;
-        else if(a->cursor == 6) a->screen = Credits;
+        } else if(a->cursor == 5) walkie_start(a);
+        else if(a->cursor == 6) a->screen = Settings;
+        else if(a->cursor == 7) a->screen = Credits;
         else {
             a->tx = a->cursor == 3;
             a->progress = 0;
@@ -1531,6 +1715,8 @@ static bool handle(App* a, InputKey k) {
     } else if(a->screen == Meter) {
         if(k == InputKeyBack) meter_stop(a);
         if(k == InputKeyOk) a->busy = (a->busy + 1) % 4;
+    } else if(a->screen == Walkie) {
+        walkie_key(a, k);
     } else if(a->screen == Scanner) {
         scan_key(a, k);
     } else if(
@@ -1661,6 +1847,7 @@ static bool handle(App* a, InputKey k) {
             if(id == 20) a->ui[9] = (a->ui[9] + 1) % 4;
             if(id > 20 && id < 25) a->ui[id - 11] = !a->ui[id - 11];
             if(id == 25 || id == 26) a->ui[id - 11] = (a->ui[id - 11] + 1) % LED_COLORS;
+            if(id == 28) a->ui[17] = (a->ui[17] + 1) % COUNT_OF(squelches);
             if(id == 27) a->ui[16] = (a->ui[16] + 1) % LED_LEVELS;
             apply_screen(a);
             if(id == 2) a->gain = a->gain % 8 + 1;
@@ -1693,6 +1880,7 @@ static uint32_t redraw_ms(const App* a) {
     if(a->screen == Menu) return 300; // icons, exit hint
     if(a->screen == Play) return a->running && !a->paused ? 150 : 350;
     if(a->screen == Meter) return 150;
+    if(a->screen == Walkie) return 250;
     if(a->screen == Scanner && !a->scan.found) return 200;
     return 1000;
 }
@@ -1722,6 +1910,7 @@ int32_t audio_radio_app(void* p) {
     a->ui[14] = LED_IDLE;
     a->ui[15] = LED_TX;
     a->ui[16] = LED_LEVEL;
+    a->ui[17] = SQUELCH;
     ui_io(a, false);
     led_show(a);
     apply_screen(a);
@@ -1742,7 +1931,7 @@ int32_t audio_radio_app(void* p) {
     bool dirty = true;
     while(run) {
         bool scanning = a->screen == Scanner && !a->scan.found;
-        uint32_t wait = scanning ? 1 : dirty ? 10 : 50;
+        uint32_t wait = scanning ? 1 : dirty || a->screen == Walkie ? 10 : 50;
         bool got = furi_message_queue_get(q, &raw, wait) == FuriStatusOk;
         while(got && !input_map(
                          &keys, &raw,
@@ -1791,6 +1980,7 @@ int32_t audio_radio_app(void* p) {
         tick(a);
         if(a->running && a->done) stop(a);
         watch_channel(a);
+        if(a->screen == Walkie && walkie_tick(a)) dirty = true;
         alerts(a, was_running);
         if(got) led_show(a);
         furi_mutex_release(a->lock);
@@ -1808,6 +1998,7 @@ int32_t audio_radio_app(void* p) {
     }
     if(a->screen == Scanner) scan_stop(a);
     if(a->screen == Meter) meter_stop(a);
+    if(a->screen == Walkie) walkie_stop(a);
     stop(a);
     save(a);
     a->ui[6] = 0;

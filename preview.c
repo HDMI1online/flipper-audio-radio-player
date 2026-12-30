@@ -17,6 +17,7 @@ static uint32_t routing[3];
 
 static int16_t* ring;
 static volatile uint16_t head, tail;
+static uint16_t delay;
 static volatile bool started, paused, run;
 static i2s_chan_handle_t channel;
 static FuriThread* thread;
@@ -82,6 +83,7 @@ bool preview_start(void) {
     ring = malloc(PREVIEW_SIZE * sizeof(int16_t));
     head = tail = 0;
     started = paused = false;
+    delay = PREVIEW_SIZE / 2;
     run = true;
     thread = furi_thread_alloc_ex("ArpSpeaker", 4 * 1024, writer, NULL);
     furi_thread_set_priority(thread, FuriThreadPriorityHigh);
@@ -95,8 +97,12 @@ bool preview_put(int16_t sample) {
     ring[head] = sample;
     __sync_synchronize();
     head = next;
-    if(!paused && !started && preview_used() >= PREVIEW_SIZE / 2) started = true;
+    if(!paused && !started && preview_used() >= delay) started = true;
     return true;
+}
+
+void preview_delay(uint16_t samples) {
+    delay = samples;
 }
 
 void preview_pause(bool pause) {

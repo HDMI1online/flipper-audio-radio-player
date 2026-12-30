@@ -71,6 +71,7 @@ void rfinit(Rf* rf, uint32_t hz) {
     rf->regs = fmtx_preset;
     rf->sample_decisions = 3U;
     rf->gain = 2;
+    rf->prebuffer = 2048U;
     rf->selected = FmtxRadioAuto;
 }
 
@@ -91,7 +92,7 @@ void rfhold(Rf* rf, uint8_t decisions) {
 static int16_t rfpop(Rf* rf) {
     uint16_t t;
     if(!rf->prime) {
-        uint16_t threshold = rf->drain ? 1U : 2048U;
+        uint16_t threshold = rf->drain ? 1U : rf->prebuffer;
         if(rfused(rf) < threshold) return 0;
         rf->prime = true;
     }
@@ -447,4 +448,30 @@ void rfscanclose(Rf* rf) {
     UNUSED(rf);
     furi_hal_subghz_idle();
     furi_hal_subghz_sleep();
+}
+
+void rfvoicetune(uint32_t hz) {
+    rfhog(true);
+    furi_hal_subghz_idle();
+    furi_hal_subghz_set_frequency_and_path(hz);
+    furi_hal_subghz_rx();
+    rfhog(false);
+}
+
+// Receives speech: the narrowest filter (58 kHz), a slow data filter (9.6 kBaud) and a
+// slow frequency correction, which makes up for the crystals but leaves the voice alone.
+void rfvoiceopen(uint32_t hz) {
+    static uint8_t preset[sizeof(fmtx_preset)];
+    memcpy(preset, fmtx_preset, sizeof(preset));
+    for(size_t i = 0; i + 1 < sizeof(preset) && preset[i]; i += 2) {
+        if(preset[i] == CC1101_MDMCFG4) preset[i + 1] = 0xF8;
+        if(preset[i] == CC1101_MDMCFG3) preset[i + 1] = 0x83;
+        if(preset[i] == CC1101_FOCCFG) preset[i + 1] = 0x06;
+    }
+    rfhog(true);
+    furi_hal_subghz_reset();
+    furi_hal_subghz_idle();
+    furi_hal_subghz_load_custom_preset(preset);
+    rfvoicetune(hz);
+    rfhog(false);
 }

@@ -41,6 +41,7 @@ typedef struct {
     const char* ext_err;
     const char* int_err;
     float limit;
+    uint16_t prebuffer; // samples to collect before the first one is sent
     bool busy;
 } Rf;
 
@@ -56,6 +57,8 @@ void rfhog(bool hog);
 bool rfscanopen(Rf* rf);
 float rfscanread(Rf* rf, uint32_t hz);
 void rfscanclose(Rf* rf);
+void rfvoiceopen(uint32_t hz);
+void rfvoicetune(uint32_t hz);
 void rfstop(Rf* rf);
 void rfledcolors(uint32_t idle, uint32_t tx);
 void rfledidle(void);
