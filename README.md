@@ -10,12 +10,24 @@ It runs on the unmodified v2.0.0 firmware. It is not for a real Flipper Zero, an
 > limits on power, duty cycle, bandwidth and content still apply. You are responsible for every
 > transmission. See [LEGAL.md](LEGAL.md).
 
-**Status:** tested in a PC simulator and checked against the v2.0.0 firmware's API table, not yet
-tested on hardware.
+**[Download the latest release](https://github.com/HDMI1online/flipper-audio-radio-player/releases/latest)**
+
+## Features
+- Play WAV and MP3 files on the speaker, or transmit them as FM audio with the built-in CC1101
+- Text to Morse, playlists, repeat, start delay and a transmit timer
+- Channel scanner and signal meter
+- Adjustable menu, play screen and LED ring colors
+
+**Status:** experimental. Tested in a PC simulator; not every feature has been checked on the
+device.
 
 ## Installation
-Copy `dist/audio_radio_player.fap` to `/ext/apps/Sub-GHz/` on the SD card, then open
-**Apps > Sub-GHz > Audio Radio Player**.
+1. Install [Flipper-Zero-ESP32-Port v2.0.0](https://github.com/Sor3nt/Flipper-Zero-ESP32-Port/releases/tag/v2.0.0)
+   on the T-Embed CC1101.
+2. Download `audio_radio_player.fap` from the
+   [latest release](https://github.com/HDMI1online/flipper-audio-radio-player/releases/latest).
+3. Copy it to `apps/Sub-GHz/` on the SD card.
+4. Open **Apps > Sub-GHz > Audio Radio Player**.
 
 ## Controls
 | Flipper | T-Embed |
